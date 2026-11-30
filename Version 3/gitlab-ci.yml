@@ -1,0 +1,68 @@
+# Disk space check -> live dashboard on GitLab Pages (and optionally IIS)
+# Needs: a Windows runner (shell executor = powershell) with tag "windows"
+# CI/CD variables (Settings > CI/CD > Variables):
+#   DISK_USER  e.g. DOMAIN\svc-diskcheck        (Masked)
+#   DISK_PASS  password of that account          (Masked)
+#   IIS_PATH   OPTIONAL, e.g. C:\inetpub\diskdashboard  (also publish to IIS)
+
+stages:
+  - publish
+
+variables:
+  HISTORY_DIR: 'C:\GitLab-Data\DiskReports'   # history CSV lives here (trends / stale detection)
+
+pages:
+  stage: publish
+  tags:
+    - windows                                  # <-- change to your Windows runner's tag
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  script:
+    - |
+      $ErrorActionPreference = 'Stop'
+      New-Item -ItemType Directory -Force -Path $env:HISTORY_DIR | Out-Null
+
+      # Credential for the remote servers (runner service account is not used for this)
+      $params = @{
+        ServerListPath = (Join-Path $PWD 'servers.txt')
+        OutputFolder   = $env:HISTORY_DIR
+      }
+      if ($env:DISK_USER -and $env:DISK_PASS) {
+        $sec = ConvertTo-SecureString $env:DISK_PASS -AsPlainText -Force
+        $params.Credential = New-Object System.Management.Automation.PSCredential($env:DISK_USER, $sec)
+      } else {
+        Write-Host 'DISK_USER / DISK_PASS not set - using the runner account.'
+      }
+
+      # Run the check. Exit codes 1-3 (warning / critical / unreachable) must NOT fail the job.
+      & (Join-Path $PWD 'Check-DiskSpace.ps1') @params
+      $code = $LASTEXITCODE
+      Write-Host "Check-DiskSpace exit code: $code (0=OK 1=warn 2=critical 3=unreachable)"
+
+      # Always rebuild the dashboard so STALE flags update even if every server was unreachable
+      try {
+        & (Join-Path $PWD 'New-DiskDashboard.ps1') `
+          -HistoryPath (Join-Path $env:HISTORY_DIR 'DiskCheck_History.csv') `
+          -OutputPath  (Join-Path $env:HISTORY_DIR 'Dashboard.html') | Out-Null
+      } catch { Write-Warning "Dashboard rebuild failed: $($_.Exception.Message)" }
+
+      $dash = Join-Path $env:HISTORY_DIR 'Dashboard.html'
+      if (-not (Test-Path $dash)) { throw "Dashboard.html was not created in $env:HISTORY_DIR" }
+
+      # Publish to GitLab Pages (job must be named "pages", artifact folder "public")
+      New-Item -ItemType Directory -Force -Path public | Out-Null
+      Copy-Item $dash 'public\index.html' -Force
+
+      # Optional: also publish to IIS on the runner machine
+      if ($env:IIS_PATH) {
+        Copy-Item $dash (Join-Path $env:IIS_PATH 'index.html') -Force
+        Write-Host "Also published to $env:IIS_PATH"
+      }
+
+      exit 0
+  artifacts:
+    paths:
+      - public
+    expire_in: 7 days
